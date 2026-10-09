@@ -253,6 +253,19 @@ def handle_memory_governor(service: MemoryService) -> str:
     })
 
 
+def normalize_project(project: Optional[str]) -> Optional[str]:
+    """Clamp project to a bare directory name.
+
+    An absolute path (e.g. 'C:\\Git') passed as project would make
+    os.path.join(vault_dir, project) discard the vault prefix (Python join
+    semantics) and write session files into that path root; the record would
+    also be scoped under a project name no auto-detection ever looks up.
+    """
+    if project and os.path.isabs(project):
+        return os.path.basename(project.rstrip("\\/")) or None
+    return project
+
+
 def handle_memory_save(
     service: MemoryService,
     title: str,
@@ -266,7 +279,7 @@ def handle_memory_save(
     project: Optional[str] = None,
 ) -> str:
     """Handle memory_save tool call. Returns JSON string."""
-    project = project or os.path.basename(os.getcwd())
+    project = normalize_project(project) or os.path.basename(os.getcwd())
 
     if category and category not in VALID_CATEGORIES:
         category = "context"
@@ -294,7 +307,7 @@ def handle_memory_search(
     sort_by: Optional[str] = None,
 ) -> str:
     """Handle memory_search tool call. Returns JSON string."""
-    results = service.search(query, limit=limit, project=project)
+    results = service.search(query, limit=limit, project=normalize_project(project))
 
     # Sort by timestamp if requested (for versioning support)
     if sort_by == "timestamp":
@@ -339,7 +352,7 @@ def handle_memory_context(
     limit: int = 10,
 ) -> str:
     """Handle memory_context tool call. Returns JSON string."""
-    project = project or os.path.basename(os.getcwd())
+    project = normalize_project(project) or os.path.basename(os.getcwd())
 
     results, total = service.get_context(
         limit=limit,
