@@ -8,3 +8,7 @@ build/
 models/
 docs/
 target/
+
+# venv accidentally created in repo root (Windows layout)
+Lib/
+Scripts/pip*.exe
