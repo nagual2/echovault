@@ -1,6 +1,11 @@
-"""MCP server tools for unified 3-tier memory system.
+"""MCP server tools for unified memory.
 
-Exposes unified memory to Windsurf/Kiro IDE.
+Since A3 (2026-12-10) the memory_unified_* tools are backed by the
+durable legacy store (index.db + vault/*.md) — the same storage as
+memory_save/memory_search. The former 3-tier store was volatile
+(Fast = :memory: of the MCP process; the migration loop was never
+started), so records died with the session. 'tier' values in responses
+are kept for API compatibility and read "legacy".
 """
 
 import json
@@ -11,8 +16,6 @@ from mcp.types import TextContent, Tool
 
 from memory.unified import (
     UnifiedMemoryService,
-    MemoryEntry,
-    MemoryTier,
     create_unified_memory,
 )
 from memory.rollback import (
@@ -20,9 +23,12 @@ from memory.rollback import (
     FeatureState,
     get_manager,
 )
+from memory.config import get_memory_home
+from memory.core import MemoryService
+from memory.models import RawMemoryInput
 
 
-# Global service instance
+# Global service instance (tier store; kept for rollback/experiments only)
 _unified_service: Optional[UnifiedMemoryService] = None
 
 def get_unified_service() -> UnifiedMemoryService:
@@ -33,24 +39,41 @@ def get_unified_service() -> UnifiedMemoryService:
     return _unified_service
 
 
-UNIFIED_SEARCH_DESCRIPTION = """Search unified memory system (Fast + Medium tiers).
+# Durable store behind the memory_unified_* tools (A3 2026-12-10)
+_legacy_service: Optional[MemoryService] = None
 
-Returns results immediately from Fast (in-memory) and Medium (SSD) tiers.
-For deep archive search, use memory_search_unified_async."""
+def get_legacy_service() -> MemoryService:
+    """Get or create the durable memory service for unified_* tools."""
+    global _legacy_service
+    if _legacy_service is None:
+        _legacy_service = MemoryService(memory_home=get_memory_home())
+    return _legacy_service
+
+def reset_legacy_service() -> None:
+    """Drop the cached durable service (tests; simulates process restart)."""
+    global _legacy_service
+    _legacy_service = None
+
+
+UNIFIED_SEARCH_DESCRIPTION = """Search unified memory system (durable store).
+
+Searches the same durable storage as memory_search (index.db + vault).
+Results survive process restarts and are never expired."""
 
 UNIFIED_ASYNC_SEARCH_DESCRIPTION = """Async search in Slow tier (semantic, archive).
 
 Non-blocking search that returns results via callback.
 Uses semantic embeddings for matching. Results arrive later."""
 
-UNIFIED_SAVE_DESCRIPTION = """Save to unified memory (Fast tier).
+UNIFIED_SAVE_DESCRIPTION = """Save to unified memory (durable store).
 
-Entry starts in Fast tier (24h TTL), migrates to Medium (7d), then Slow (archive).
-Use this for all new memories - the system handles tier management."""
+Writes to the same durable storage as memory_save (index.db + vault/*.md).
+Records survive process restarts and are never expired. (A3 2026-12-10:
+the volatile tier store is retired — it lost records on session end.)"""
 
-UNIFIED_CONTEXT_DESCRIPTION = """Get context from Fast and Medium tiers.
+UNIFIED_CONTEXT_DESCRIPTION = """Get context from unified memory (durable store).
 
-Retrieves recent memories for context injection.
+Retrieves recent memories for context injection from the durable storage.
 Faster than search - no query processing needed."""
 
 ROLLBACK_STATUS_DESCRIPTION = """Check rollback system status.
@@ -191,29 +214,36 @@ async def handle_unified_search(
     limit: int = 5,
     project: Optional[str] = None
 ) -> list[TextContent]:
-    """Handle unified memory search."""
-    service = get_unified_service()
-    
-    results = service.search_sync(query, limit=limit, project=project)
-    
-    # Format results
+    """Handle unified memory search (durable store)."""
+    service = get_legacy_service()
+
+    results = service.search(query, limit=limit, project=project)
+
+    # Format results (rows are memories-table dicts; tags is a JSON string)
     formatted = []
-    for entry in results:
+    for row in results:
+        tags = row.get("tags") or []
+        if isinstance(tags, str):
+            try:
+                tags = json.loads(tags)
+            except (ValueError, TypeError):
+                tags = []
         formatted.append({
-            "id": entry.id,
-            "title": entry.title,
-            "what": entry.what,
-            "tier": entry.tier.value,
-            "timestamp": entry.timestamp,
-            "tags": entry.tags,
-            "project": entry.project,
+            "id": row.get("id"),
+            "title": row.get("title"),
+            "what": row.get("what"),
+            "tier": "legacy",
+            "timestamp": row.get("created_at"),
+            "tags": tags,
+            "project": row.get("project"),
+            "score": row.get("score"),
         })
-    
+
     return [TextContent(type="text", text=json.dumps({
         "results": formatted,
         "count": len(formatted),
         "query": query,
-        "tier": "fast+medium"
+        "tier": "legacy"
     }, indent=2))]
 
 
@@ -221,24 +251,31 @@ async def handle_unified_context(
     limit: int = 10,
     project: Optional[str] = None
 ) -> list[TextContent]:
-    """Handle unified memory context retrieval."""
-    service = get_unified_service()
-    
-    context = service.get_context(limit=limit, project=project)
-    
+    """Handle unified memory context retrieval (durable store)."""
+    service = get_legacy_service()
+
+    pointers, total = service.get_context(limit=limit, project=project)
+
     formatted = []
-    for entry in context:
+    for row in pointers:
+        tags = row.get("tags") or []
+        if isinstance(tags, str):
+            try:
+                tags = json.loads(tags)
+            except (ValueError, TypeError):
+                tags = []
         formatted.append({
-            "id": entry.id,
-            "title": entry.title,
-            "category": entry.category,
-            "tags": entry.tags,
-            "tier": entry.tier.value,
+            "id": row.get("id"),
+            "title": row.get("title"),
+            "category": row.get("category"),
+            "tags": tags,
+            "tier": "legacy",
         })
-    
+
     return [TextContent(type="text", text=json.dumps({
         "context": formatted,
         "count": len(formatted),
+        "total": total,
     }, indent=2))]
 
 
@@ -252,31 +289,27 @@ async def handle_unified_save(
     project: Optional[str] = None,
     details: Optional[str] = None,
 ) -> list[TextContent]:
-    """Handle unified memory save."""
-    service = get_unified_service()
-    
-    import time
-    entry = MemoryEntry(
-        id=str(__import__('uuid').uuid4()),
+    """Handle unified memory save (durable store)."""
+    service = get_legacy_service()
+
+    raw = RawMemoryInput(
         title=title,
         what=what,
-        tier=MemoryTier.FAST,
-        timestamp=int(time.time()),
-        tags=tags or [],
         why=why,
         impact=impact,
+        tags=tags or [],
         category=category,
-        project=project,
         details=details,
     )
-    
-    service.save(entry)
-    
+    result = service.save(raw, project=project)
+
     return [TextContent(type="text", text=json.dumps({
         "status": "saved",
-        "id": entry.id,
-        "tier": "fast",
+        "id": result.get("id"),
+        "tier": "legacy",
         "title": title,
+        "file_path": result.get("file_path"),
+        "action": result.get("action"),
     }, indent=2))]
 
 
