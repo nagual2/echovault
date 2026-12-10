@@ -521,3 +521,27 @@ def test_dimension_mismatch_falls_back_to_fts(env_home):
     assert len(results) >= 1
 
     service.close()
+
+
+def test_save_survives_embedding_failure(env_home):
+    """Embedding failure/timeout must not fail the save; memory stays FTS-searchable."""
+    from memory.embeddings.base import EmbeddingProvider
+
+    class FailingEmbeddingProvider(EmbeddingProvider):
+        def embed(self, text):
+            raise RuntimeError("simulated cold-model timeout")
+
+    service = MemoryService(memory_home=str(env_home))
+    service._embedding_provider = FailingEmbeddingProvider()
+
+    raw = RawMemoryInput(
+        title="Timeout Survivor",
+        what="Saved despite embedding failure",
+    )
+    result = service.save(raw, project="test-project")
+
+    assert result["id"]
+    results = service.search("Timeout Survivor", limit=5)
+    assert len(results) >= 1
+
+    service.close()
